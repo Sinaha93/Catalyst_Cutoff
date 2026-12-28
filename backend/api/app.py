@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.adapters.lock import WorkspaceLock
+from backend.api.erp_corrections import register_erp_corrections
 from backend.adapters.storage import SCHEMA_VERSION, Store
 from backend.application.workflow import Workflow
 from backend.application.imports import Imports, MAX_BYTES
@@ -135,7 +136,7 @@ class ReviewPDFInput(BaseModel):
     reason: str = Field(min_length=1,max_length=1000)
 
 
-def create_app(data_dir: Path, static_dir: Path | None = None, on_ready=None, on_shutdown=None):
+def create_app(data_dir: Path, static_dir: Path | None = None, on_ready=None, on_shutdown=None, erp_only=False, on_pick_storage=None, workspace_lock=None):
     store = Store(data_dir)
     workflow = Workflow(store)
     imports = Imports(store)
@@ -143,14 +144,20 @@ def create_app(data_dir: Path, static_dir: Path | None = None, on_ready=None, on
 
     @asynccontextmanager
     async def lifespan(app):
-        with WorkspaceLock(data_dir):
-            store.initialize()
+        from contextlib import nullcontext
+        with nullcontext() if workspace_lock is not None else WorkspaceLock(data_dir):
+            if not erp_only:
+                store.initialize()
             if on_ready:
                 on_ready()
-            yield
+            try:
+                yield
+            finally:
+                erp_corrections.stop()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = store
+    erp_corrections = register_erp_corrections(app, store, move_list=erp_only)
 
     @app.middleware('http')
     async def local_session(request: Request, call_next):
@@ -181,7 +188,34 @@ def create_app(data_dir: Path, static_dir: Path | None = None, on_ready=None, on
 
     @app.get('/api/session')
     def session():
-        return {'token': token, 'data_dir': str(store.root), 'schema_version': SCHEMA_VERSION, 'stage': 'W5 월 통합 검토'}
+        return {'token': token, 'data_dir': str(store.root), 'schema_version': SCHEMA_VERSION,
+                'stage': 'ERP 마감처 이동' if erp_only else 'W5 월 통합 검토',
+                'can_pick_storage': on_pick_storage is not None}
+
+    @app.post('/api/storage-folder')
+    def storage_folder():
+        if on_pick_storage is None:
+            raise WorkflowError('STORAGE_PICKER_UNAVAILABLE','PC 실행 아이콘으로 프로그램을 열어 주세요.', 409)
+        try:
+            selected=on_pick_storage()
+        except (OSError,RuntimeError,ValueError) as exc:
+            raise WorkflowError('STORAGE_FOLDER_INVALID',str(exc)) from exc
+        return {'next_data_dir':str(selected) if selected is not None else None,
+                'restart_required':selected is not None and Path(selected).resolve()!=store.root}
+
+    @app.post('/api/shutdown')
+    def shutdown(tasks: BackgroundTasks):
+        if erp_corrections.operation_lock.locked():
+            raise WorkflowError('ERP_BUSY','진행 중인 ERP 작업을 마친 뒤 종료해 주세요.',409)
+        if on_shutdown is None:
+            raise WorkflowError('SHUTDOWN_UNAVAILABLE', '실행 창에서 종료해 주세요.')
+        tasks.add_task(on_shutdown)
+        return {'status': 'stopping'}
+
+    if erp_only:
+        if static_dir is not None:
+            app.mount('/', StaticFiles(directory=static_dir, html=True), name='frontend')
+        return app
 
     @app.get('/api/months/{month}/holds')
     def holds_preview(month: str):
@@ -317,13 +351,6 @@ def create_app(data_dir: Path, static_dir: Path | None = None, on_ready=None, on
     @app.get('/api/masters/{version_id}/export')
     def master_export(version_id: str):
         return Response(Masters(store).export(version_id),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="master-review.xlsx"'})
-
-    @app.post('/api/shutdown')
-    def shutdown(tasks: BackgroundTasks):
-        if on_shutdown is None:
-            raise WorkflowError('SHUTDOWN_UNAVAILABLE', '실행 창에서 종료해 주세요.')
-        tasks.add_task(on_shutdown)
-        return {'status': 'stopping'}
 
     @app.get('/api/months/{month}/closing')
     def closing(month: str):

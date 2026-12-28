@@ -1,3 +1,4 @@
+import {ERPMoveApp} from './ERPMoveApp';
 import {Masters,MonthReset} from './Masters';
 import {Closing} from './Closing';
 import {Workflow,type ReviewProgress,type SourceProgress} from './Workflow';
@@ -170,4 +171,4 @@ function App() {
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<App/>);
+createRoot(document.getElementById('root')!).render(location.hash==='#erp-move'?<ERPMoveApp/>:<App/>);
